@@ -424,7 +424,11 @@ extension KeyboardInjector {
                   CFEqual(current, preservedElement) else { return .unavailable }
             return .preserved
         }
-        if let newlyFocusedElement = focusOutcome.newlyFocusedElement {
+        // Electron hosts (e.g. WorkBuddy) drop their freshly established keyboard focus
+        // when a synthetic navigation key (Command+Down) is injected right after the composer
+        // is focused, so the input method falls back to the clipboard. The composer is already
+        // focused here; skip the caret move for those integrations.
+        if let newlyFocusedElement = focusOutcome.newlyFocusedElement, integration != .workBuddy {
             _ = moveAccessibilityCaretToEnd(
                 of: newlyFocusedElement,
                 canContinue: {
