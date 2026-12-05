@@ -12,6 +12,10 @@ final class VoiceSessionRuntime {
     let pendingStart = BluetoothPendingAudioStart()
     var stopRequested = false
     var pendingKeyRelease: (id: UUID, deviceIdentifier: UUID)?
+    /// G9N9N: the dictation shortcut held back until the stream carries audio.
+    /// The remote is silent for ~1.7 s after a press, and opening the input
+    /// method before that is what swallows the first words.
+    var deferredVoiceKeyPressMode: VoiceKeyMode?
     var activeDeviceIdentifier: UUID?
     var bluetoothVoiceTraceCounter: UInt64 = 0
     var activeBluetoothVoiceTraceID: UInt64?
@@ -38,6 +42,7 @@ final class VoiceSessionRuntime {
         isActive = false
         pendingStart.cancel()
         stopRequested = false
+        deferredVoiceKeyPressMode = nil
         commandAudio.cancel()
     }
 }

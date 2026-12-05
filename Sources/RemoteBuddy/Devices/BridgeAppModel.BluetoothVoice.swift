@@ -163,6 +163,7 @@ extension BridgeAppModel {
             streaming: true,
             forceSoftware: requiresOrderedVoiceFn ||
                 (bridge.identifiedModel?.isATVVRemote == true && !settings.effectiveVoiceFnTapModeEnabled),
+            keySetter: shouldDeferVoiceKeyPress(for: bridge) ? deferredVoiceKeyPressSetter(bridge: bridge) : nil,
             completion: { [self] activated in
             guard activated else {
                 if g9n9nSmartToggle.ownerBridgeID == identifier {
@@ -327,6 +328,12 @@ extension BridgeAppModel {
             }
         }
         guard let identifier = bridge.deviceIdentifier else { return }
+        if identifier == voiceSession.activeDeviceIdentifier,
+           voiceSession.deferredVoiceKeyPressMode != nil {
+            // Released before any audio: deliver the press it would have had.
+            flushDeferredVoiceKeyPress(reason: "remote_stop", bridge: bridge)
+        }
+        releaseFirstAudioHold(reason: "remote_stop")
         if (identifier == voiceSession.activeDeviceIdentifier && voiceKeyActivationInProgress) ||
             voiceSession.pendingStart.identifier == identifier {
             if g9n9nSmartToggle.recordShortReleaseDuringPreparation(
@@ -493,8 +500,101 @@ extension BridgeAppModel {
         }
     }
 
+    /// G9N9N only: the remote announces a stream ~50 ms after the press but
+    /// carries no audio for ~1.7 s, so the dictation shortcut is held back until
+    /// the first decoded packet instead of opening the input method onto silence.
+    func shouldDeferVoiceKeyPress(for bridge: BluetoothRemoteBridge) -> Bool {
+        FirstAudioGatePolicy.waitsForFirstAudio()
+            && bridge.deviceInformation.hidVersion == FirstAudioGatePolicy.jieLiHIDVersion
+            && bridge.identifiedModel?.isChromecastRemote == true
+            && !settings.effectiveVoiceFnTapModeEnabled
+    }
+
+    /// ~1.5 s at 16 kHz: a tool that never opens its input must not turn into a
+    /// growing backlog.
+    static let firstAudioHoldSampleLimit = 24_000
+
+    func deferredVoiceKeyPressSetter(bridge: BluetoothRemoteBridge) -> (VoiceKeyMode, Bool) -> Bool {
+        { [weak self, weak bridge] mode, pressed in
+            guard let self else { return false }
+            guard pressed else { return true }
+            self.voiceSession.deferredVoiceKeyPressMode = mode
+            self.deferredVoiceKeyPressStartedAt = Date()
+            AppLogger.shared.write("VOICE KEY deferred reason=awaiting_audio mode=\(mode.rawValue)")
+            self.deferredVoiceKeyPressDeadline?.cancel()
+            self.deferredVoiceKeyPressDeadline = self.scheduleDeferredVoiceKeyPress(2.5) { [weak self, weak bridge] in
+                guard let bridge else { return }
+                self?.flushDeferredVoiceKeyPress(reason: "timed_out", bridge: bridge)
+            }
+            return true
+        }
+    }
+
+    func flushDeferredVoiceKeyPress(reason: String, bridge: BluetoothRemoteBridge) {
+        guard let mode = voiceSession.deferredVoiceKeyPressMode else { return }
+        voiceSession.deferredVoiceKeyPressMode = nil
+        deferredVoiceKeyPressDeadline?.cancel()
+        deferredVoiceKeyPressDeadline = nil
+        let waitedMilliseconds = deferredVoiceKeyPressStartedAt.map {
+            Int(Date().timeIntervalSince($0) * 1_000)
+        } ?? -1
+        deferredVoiceKeyPressStartedAt = nil
+        let submitted = KeyboardInjector.setVoiceKeyPressed(mode, isPressed: true)
+        AppLogger.shared.write(
+            "VOICE KEY deferred_flushed reason=\(reason) mode=\(mode.rawValue) " +
+                "submitted=\(submitted) press_delay_ms=\(waitedMilliseconds)"
+        )
+        guard submitted, reason == "first_audio" else { return }
+        beginFirstAudioHold(bridge: bridge)
+    }
+
+    /// The first packet only proves the remote's microphone is live; the tool
+    /// still needs a few hundred milliseconds to open its input, and whatever is
+    /// played into the still-closed device is heard by nobody. Hold the head of
+    /// the stream and replay it as pre-roll: the words still arrive, a beat late,
+    /// instead of being swallowed.
+    func beginFirstAudioHold(bridge: BluetoothRemoteBridge) {
+        guard firstAudioHold == nil else { return }
+        let hold = FirstAudioGatePolicy.hold()
+        guard hold > 0 else {
+            AppLogger.shared.write("VOICE GATE hold_skipped reason=disabled")
+            return
+        }
+        firstAudioHold = []
+        firstAudioHoldBridge = bridge
+        firstAudioHoldStartedAt = Date()
+        firstAudioHoldDeadline?.cancel()
+        firstAudioHoldDeadline = scheduleDeferredVoiceKeyPress(hold) { [weak self] in
+            self?.releaseFirstAudioHold(reason: "deadline")
+        }
+        AppLogger.shared.write("VOICE GATE hold ms=\(Int(hold * 1_000)) reason=tool_warmup")
+    }
+
+    func releaseFirstAudioHold(reason: String) {
+        guard let held = firstAudioHold else { return }
+        let bridge = firstAudioHoldBridge
+        let waitedMilliseconds = firstAudioHoldStartedAt.map {
+            Int(Date().timeIntervalSince($0) * 1_000)
+        } ?? -1
+        firstAudioHold = nil
+        firstAudioHoldBridge = nil
+        firstAudioHoldStartedAt = nil
+        firstAudioHoldDeadline?.cancel()
+        firstAudioHoldDeadline = nil
+        AppLogger.shared.write(
+            "VOICE GATE released reason=\(reason) held_samples=\(held.count) " +
+                "held_ms=\(waitedMilliseconds)"
+        )
+        guard let bridge, let identifier = bridge.deviceIdentifier, !held.isEmpty else { return }
+        routeBluetoothVoiceSamples(held, from: bridge, identifier: identifier, isPreRoll: true)
+    }
+
     func bluetoothBridge(_ bridge: BluetoothRemoteBridge, didDecode samples: [Int16]) {
         guard let identifier = bridge.deviceIdentifier else { return }
+        if identifier == voiceSession.activeDeviceIdentifier,
+           voiceSession.deferredVoiceKeyPressMode != nil {
+            flushDeferredVoiceKeyPress(reason: "first_audio", bridge: bridge)
+        }
         if identifier == voiceSession.pendingStart.identifier {
             let appendResult = voiceSession.pendingStart.appendPreservingOrder(samples)
             if appendResult.accepted {
@@ -560,6 +660,18 @@ extension BridgeAppModel {
         isPreRoll: Bool = false
     ) {
         guard identifier == voiceSession.activeDeviceIdentifier else { return }
+        if voiceSession.deferredVoiceKeyPressMode != nil {
+            // Packet buffered while the output was still being configured: it is
+            // the first audible audio of the press, so the tool opens now.
+            flushDeferredVoiceKeyPress(reason: "first_audio", bridge: bridge)
+        }
+        if firstAudioHold != nil {
+            firstAudioHold?.append(contentsOf: samples)
+            if (firstAudioHold?.count ?? 0) >= Self.firstAudioHoldSampleLimit {
+                releaseFirstAudioHold(reason: "capacity")
+            }
+            return
+        }
         let deliveryGeneration = voiceSession.voiceAudioDeliveryDiagnostic.generation
         let handledByFnTapMode = voiceFnTapSession.receive(samples, isPreRoll: isPreRoll)
         let enqueued: Bool

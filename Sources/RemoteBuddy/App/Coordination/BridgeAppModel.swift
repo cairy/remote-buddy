@@ -233,6 +233,15 @@ final class BridgeAppModel: ObservableObject, BluetoothRemoteBridgeDelegate {
     var voiceKeyStateSetter: ((VoiceKeyMode, Bool) -> Bool)?
     var heldVoiceKeyMode: VoiceKeyMode?
     var pendingVoiceKeyMode: VoiceKeyMode?
+    /// Deadline for a dictation shortcut held back until the stream carries audio.
+    var deferredVoiceKeyPressDeadline: ScheduledOperation?
+    var deferredVoiceKeyPressStartedAt: Date?
+    var scheduleDeferredVoiceKeyPress: OperationScheduler = ScheduledOperation.mainQueue
+    /// Audio decoded before the dictation tool opened its input; replayed as pre-roll.
+    var firstAudioHold: [Int16]?
+    var firstAudioHoldBridge: BluetoothRemoteBridge?
+    var firstAudioHoldStartedAt: Date?
+    var firstAudioHoldDeadline: ScheduledOperation?
     // Main-queue state; only input-source waits can pump/reenter that queue.
     var voiceKeyActivationInProgress = false
     var voiceKeyActivationGeneration: UInt64 = 0
